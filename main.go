@@ -1,11 +1,13 @@
 package main
 
 import (
+	"flag"
 	"log"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/danomagnum/gologix"
 )
@@ -20,10 +22,15 @@ type IOOutput struct {
 	Data [496]byte
 }
 
+var addr = flag.String("addr", ":8000", "address for the web server to listen on")
+
 func main() {
+	flag.Parse()
 	if err := LoadConfig(); err != nil {
 		log.Printf("config: load error: %v (using defaults)", err)
 	}
+
+	go hist.Preload(GetConfig())
 
 	// ioCh bridges the gologix channel provider to the historian.
 	ioCh := make(chan [496]byte, 2048)
@@ -34,6 +41,9 @@ func main() {
 	go func() {
 		dataCh := provider.GetOutputDataChannel()
 		for data := range dataCh {
+			// This is done here instead of in the historian so that graphs keep
+			// working when the disk is slow or missing.
+			hist.Add(time.Now(), data.Data[:], GetConfig())
 			select {
 			case ioCh <- data.Data:
 			default:
@@ -79,7 +89,7 @@ func main() {
 		}
 	}()
 
-	if err := serveWeb(":8000"); err != nil {
+	if err := serveWeb(*addr); err != nil {
 		log.Fatalf("web: %v", err)
 	}
 }

@@ -1,0 +1,333 @@
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	parquet "github.com/parquet-go/parquet-go"
+)
+
+// historyResolution is how far apart samples kept in memory are.  Frames arrive from the
+// PLC faster than this; the parquet files still get every one of them.
+const historyResolution = time.Second
+
+// historyGap is how long to go without a sample before a graph shows a break in the line.
+const historyGap = 10 * time.Second
+
+// history keeps the last few hours of every configured field in memory so graphs can be
+// drawn without touching the parquet files.  A missing value is NaN.
+type history struct {
+	mu     sync.RWMutex
+	fields []FieldDef
+	times  []int64 // unix milliseconds, always increasing
+	vals   [][]float32
+}
+
+var hist history
+
+// point is one graph point: time in unix milliseconds, and the value or nil for a gap.
+type point struct {
+	T int64
+	V *float64
+}
+
+func (p point) MarshalJSON() ([]byte, error) {
+	if p.V == nil {
+		return fmt.Appendf(nil, "[%d,null]", p.T), nil
+	}
+	return fmt.Appendf(nil, "[%d,%g]", p.T, *p.V), nil
+}
+
+// Add records one raw IO frame.
+func (h *history) Add(now time.Time, raw []byte, cfg Config) {
+	if cfg.HistoryHours <= 0 {
+		return
+	}
+	t := now.UnixMilli()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.setFields(cfg.Fields)
+
+	// If the clock was set back, what was recorded "after" now can't be placed anymore.
+	for n := len(h.times); n > 0 && h.times[n-1] > t; n = len(h.times) {
+		h.truncate(n - 1)
+	}
+	res := historyResolution.Milliseconds()
+	if n := len(h.times); n > 0 && h.times[n-1]/res == t/res {
+		return
+	}
+
+	h.times = append(h.times, t)
+	for i, f := range h.fields {
+		h.vals[i] = append(h.vals[i], toFloat(encodeValue(raw, f)))
+	}
+	h.trim(t - historyWindow(cfg).Milliseconds())
+}
+
+func historyWindow(cfg Config) time.Duration {
+	return time.Duration(cfg.HistoryHours * float64(time.Hour))
+}
+
+func (h *history) truncate(n int) {
+	h.times = h.times[:n]
+	for i := range h.vals {
+		h.vals[i] = h.vals[i][:n]
+	}
+}
+
+// trim drops samples older than cutoff.  It waits for a batch of them to build up because
+// everything after them has to be moved.
+func (h *history) trim(cutoff int64) {
+	n := sort.Search(len(h.times), func(i int) bool { return h.times[i] >= cutoff })
+	if n < 600 {
+		return
+	}
+	h.times = slices.Delete(h.times, 0, n)
+	for i := range h.vals {
+		h.vals[i] = slices.Delete(h.vals[i], 0, n)
+	}
+}
+
+// setFields matches the stored columns to the configured fields.  Fields that didn't change
+// keep their history.
+func (h *history) setFields(fields []FieldDef) {
+	if slices.Equal(h.fields, fields) {
+		return
+	}
+	vals := make([][]float32, len(fields))
+	for i, f := range fields {
+		if old := slices.Index(h.fields, f); old >= 0 {
+			vals[i] = slices.Clone(h.vals[old])
+			continue
+		}
+		vals[i] = make([]float32, len(h.times))
+		for j := range vals[i] {
+			vals[i][j] = float32(math.NaN())
+		}
+	}
+	h.fields = slices.Clone(fields)
+	h.vals = vals
+}
+
+// Query returns one field between two times.  When there is more data than points to show,
+// the lowest and highest value of each interval are kept so short spikes stay visible.
+func (h *history) Query(name string, since, until time.Time, points int) ([]point, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	col := slices.IndexFunc(h.fields, func(f FieldDef) bool { return f.Name == name })
+	if col < 0 {
+		return nil, fmt.Errorf("no field named %q", name)
+	}
+	vals := h.vals[col]
+	start, end := since.UnixMilli(), until.UnixMilli()
+	width := max((end-start)/int64(points), 1)
+
+	out := make([]point, 0, 2*points)
+	add := func(i int) {
+		v := float64(vals[i])
+		out = append(out, point{h.times[i], &v})
+	}
+	lo, hi := -1, -1 // sample numbers of the lowest and highest value in this interval
+	flush := func() {
+		if lo < 0 {
+			return
+		}
+		add(min(lo, hi))
+		if lo != hi {
+			add(max(lo, hi))
+		}
+		lo, hi = -1, -1
+	}
+
+	bucket, last := int64(-1), int64(0)
+	first := sort.Search(len(h.times), func(i int) bool { return h.times[i] >= start })
+	for i := first; i < len(h.times) && h.times[i] <= end; i++ {
+		if v := float64(vals[i]); math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		t := h.times[i]
+		if last != 0 && t-last > historyGap.Milliseconds() {
+			flush()
+			out = append(out, point{T: last + 1})
+		}
+		if b := (t - start) / width; b != bucket {
+			flush()
+			bucket = b
+		}
+		if lo < 0 || vals[i] < vals[lo] {
+			lo = i
+		}
+		if hi < 0 || vals[i] > vals[hi] {
+			hi = i
+		}
+		last = t
+	}
+	flush()
+	return out, nil
+}
+
+// Latest returns the time of the newest sample, or the zero time if there aren't any.
+func (h *history) Latest() time.Time {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.times) == 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(h.times[len(h.times)-1])
+}
+
+// Preload fills in the time before the program started from the recorded files.  Samples can
+// keep being added while it runs.
+func (h *history) Preload(cfg Config) {
+	if cfg.HistoryHours <= 0 {
+		return
+	}
+	begin := time.Now()
+	old := history{}
+	old.setFields(cfg.Fields)
+	for _, path := range recentFiles(cfg.OutputDir, begin.Add(-historyWindow(cfg))) {
+		if err := old.loadFile(path, begin.Add(-historyWindow(cfg))); err != nil {
+			// Normal for a file that is being written, or wasn't closed properly.
+			log.Printf("history: skipping %s: %v", path, err)
+		}
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.setFields(cfg.Fields)
+	n := len(old.times)
+	if len(h.times) > 0 {
+		n = sort.Search(n, func(i int) bool { return old.times[i] >= h.times[0] })
+	}
+	old.truncate(n)
+	h.times = append(old.times, h.times...)
+	for i := range h.vals {
+		h.vals[i] = append(old.vals[i], h.vals[i]...)
+	}
+	log.Printf("history: loaded %d samples from files in %v", n, time.Since(begin).Round(time.Millisecond))
+}
+
+// recentFiles lists parquet files modified after cutoff, oldest first.  Subdirectories are included.
+func recentFiles(dir string, cutoff time.Time) []string {
+	type file struct {
+		path string
+		mod  time.Time
+	}
+	var files []file
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || filepath.Ext(path) != ".parquet" {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.ModTime().After(cutoff) {
+			files = append(files, file{path, info.ModTime()})
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("history: listing %q: %v", dir, err)
+	}
+	slices.SortFunc(files, func(a, b file) int { return a.mod.Compare(b.mod) })
+	paths := make([]string, len(files))
+	for i := range files {
+		paths[i] = files[i].path
+	}
+	return paths
+}
+
+func (h *history) loadFile(path string, cutoff time.Time) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	pf, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		return err
+	}
+
+	// Work out which field each column in the file belongs to.  Files keep the fields they
+	// were made with so they don't have to match the current config.
+	columns := pf.Schema().Columns()
+	field := make([]int, len(columns))
+	tsCol := -1
+	for c, p := range columns {
+		name := p[len(p)-1]
+		field[c] = slices.IndexFunc(h.fields, func(f FieldDef) bool { return f.Name == name })
+		if name == "prevTimestamp" {
+			tsCol = c
+		}
+	}
+	if tsCol < 0 {
+		return fmt.Errorf("no timestamp column")
+	}
+
+	r := parquet.NewReader(pf)
+	defer r.Close()
+	rows := make([]parquet.Row, 512)
+	res := historyResolution.Milliseconds()
+	for {
+		n, err := r.ReadRows(rows)
+		for _, row := range rows[:n] {
+			var t int64
+			for _, v := range row {
+				if v.Column() == tsCol {
+					t = v.Int64() / int64(time.Millisecond)
+				}
+			}
+			if t < cutoff.UnixMilli() {
+				continue
+			}
+			if k := len(h.times); k > 0 && t/res <= h.times[k-1]/res {
+				continue
+			}
+			h.times = append(h.times, t)
+			for i := range h.vals {
+				h.vals[i] = append(h.vals[i], float32(math.NaN()))
+			}
+			for _, v := range row {
+				if i := field[v.Column()]; i >= 0 {
+					h.vals[i][len(h.times)-1] = toFloat(v)
+				}
+			}
+		}
+		if err != nil || n == 0 {
+			break // io.EOF, or a damaged file: keep what was readable
+		}
+	}
+	return nil
+}
+
+func toFloat(v parquet.Value) float32 {
+	if v.IsNull() {
+		return float32(math.NaN())
+	}
+	switch v.Kind() {
+	case parquet.Boolean:
+		if v.Boolean() {
+			return 1
+		}
+		return 0
+	case parquet.Int32:
+		return float32(v.Int32())
+	case parquet.Float:
+		return v.Float()
+	}
+	return float32(math.NaN())
+}

@@ -12,10 +12,10 @@ import (
 	"time"
 )
 
-//go:embed templates/index.html
+//go:embed templates/*.html
 var templateFS embed.FS
 
-var tmpl = template.Must(template.ParseFS(templateFS, "templates/index.html"))
+var tmpl = template.Must(template.ParseFS(templateFS, "templates/*.html"))
 
 type fileEntry struct {
 	Name    string
@@ -35,6 +35,9 @@ func serveWeb(addr string) error {
 	mux.HandleFunc("GET /", handleIndex)
 	mux.HandleFunc("POST /config", handleSaveConfig)
 	mux.HandleFunc("POST /rotate", handleRotate)
+	mux.HandleFunc("GET /graph", handleGraph)
+	mux.HandleFunc("GET /api/fields", handleFields)
+	mux.HandleFunc("GET /api/data", handleData)
 	log.Printf("web: listening on %s", addr)
 	return http.ListenAndServe(addr, mux)
 }
@@ -42,7 +45,7 @@ func serveWeb(addr string) error {
 func handleIndex(w http.ResponseWriter, r *http.Request) {
 	msg := r.URL.Query().Get("saved")
 	pd := buildPageData(msg)
-	if err := tmpl.Execute(w, pd); err != nil {
+	if err := tmpl.ExecuteTemplate(w, "index.html", pd); err != nil {
 		log.Printf("web: template error: %v", err)
 	}
 }
@@ -124,6 +127,12 @@ func handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		flushSecs = 60
 	}
 
+	historyHours, err := strconv.ParseFloat(r.FormValue("history_hours"), 64)
+	if err != nil || !(historyHours >= 0) {
+		historyHours = defaultHistoryHours
+	}
+	historyHours = min(historyHours, 24*31)
+
 	rotateBase := r.FormValue("rotate_base_time")
 	if rotateBase == "" {
 		rotateBase = "00:00"
@@ -146,6 +155,7 @@ func handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		MaxTotalSizeBytes:    maxTotalSize,
 		MaxFileCount:         maxFileCount,
 		FlushIntervalSeconds: flushSecs,
+		HistoryHours:         historyHours,
 	}
 
 	if err := SaveConfig(cfg); err != nil {

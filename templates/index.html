@@ -76,12 +76,18 @@
     <input type="number" id="flush_interval_seconds" name="flush_interval_seconds"
            value="{{.Config.FlushIntervalSeconds}}" min="0" step="1">
   </p>
+  <p>
+    <label for="history_hours">Graph History in Memory (hours, 0=disabled):</label>
+    <input type="number" id="history_hours" name="history_hours"
+           value="{{.Config.HistoryHours}}" min="0" max="744" step="any">
+    <span style="color:#666;font-size:.9em;">Longest time a graph can show.</span>
+  </p>
 
   <h2>Field Definitions</h2>
   <p>Map named fields onto the 496-byte output buffer. Offsets are zero-based byte positions.</p>
   <table class="fields">
     <thead>
-      <tr><th>Name</th><th>Type</th><th>Offset (bytes)</th><th>Bit (bool only)</th><th></th></tr>
+      <tr><th>Name</th><th>Type</th><th>Offset (bytes)</th><th>Bit (bool only)</th><th></th><th></th></tr>
     </thead>
     <tbody id="fields-body">
       {{range .Config.Fields}}
@@ -100,6 +106,7 @@
         <td><input type="number" name="fields_offset" value="{{.Offset}}" min="0" max="499"></td>
         <td><input type="number" name="fields_bitpos" value="{{.BitPos}}" min="0" max="7" style="width:60px;{{if ne .Type "bool"}} display:none;{{end}}"></td>
         <td><button type="button" class="btn" onclick="this.closest('tr').remove()">Remove</button></td>
+        <td><a href="/graph?field={{.Name}}&amp;hours={{$.Config.HistoryHours}}" target="_blank">Graph</a></td>
       </tr>
       {{end}}
     </tbody>

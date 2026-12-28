@@ -9,6 +9,8 @@ import (
 
 const filePath = "config.json"
 
+const defaultHistoryHours = 24
+
 // FieldDef describes how to decode one named field from the raw IO output bytes.
 type FieldDef struct {
 	Name   string `json:"name"`
@@ -27,6 +29,7 @@ type Config struct {
 	MaxTotalSizeBytes    int64      `json:"max_total_size_bytes"`   // 0 = disabled
 	MaxFileCount         int        `json:"max_file_count"`         // 0 = disabled
 	FlushIntervalSeconds float64    `json:"flush_interval_seconds"` // 0 = disabled
+	HistoryHours         float64    `json:"history_hours"`          // kept in memory for graphs, 0 = disabled
 }
 
 var (
@@ -52,6 +55,8 @@ func LoadConfig() error {
 		}
 		return err
 	}
+	// Config files from before this setting existed get the default instead of 0.
+	current.HistoryHours = defaultHistoryHours
 	return json.Unmarshal(data, &current)
 }
 
@@ -88,6 +93,7 @@ func defaults() Config {
 		MaxTotalSizeBytes:    10 * 1024 * 1024 * 1024, // 10 GB
 		MaxFileCount:         365,
 		FlushIntervalSeconds: 60,
+		HistoryHours:         defaultHistoryHours,
 		Fields:               []FieldDef{},
 	}
 }

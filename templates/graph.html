@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>{{.Title}}</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #msg { position: absolute; top: 2px; left: 0; right: 0; width: fit-content; margin: 0 auto; text-align: center;
+         font: bold 11px sans-serif; color: #a00; background: rgba(255,255,255,.85); padding: 1px 6px; }
+  #msg:empty { display: none; }
+</style>
+</head>
+<body>
+<canvas id="graph"></canvas>
+<div id="msg"></div>
+<script>
+"use strict";
+const options = {{.Options}};
+const DEFAULT_COLORS = ["#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b"];
+const STALE_MS = 30000;
+
+const canvas = document.getElementById("graph");
+const msg = document.getElementById("msg");
+const ctx = canvas.getContext("2d");
+let data = null;
+let mouse = null;
+let timer = null;
+
+function color(i){ return options.colors && options.colors[i] || DEFAULT_COLORS[i % DEFAULT_COLORS.length]; }
+
+async function load(){
+  clearTimeout(timer);
+  const width = Math.max(canvas.clientWidth, 100);
+  const query = new URLSearchParams({hours: options.hours, points: Math.round(width)});
+  options.fields.forEach(f => query.append("field", f));
+  try {
+    const response = await fetch("api/data?" + query);
+    if (!response.ok) throw new Error((await response.text()).trim());
+    data = await response.json();
+    if (!data.latest) msg.textContent = "No data yet";
+    else if (data.now - data.latest > STALE_MS) msg.textContent = "No data since " + new Date(data.latest).toLocaleString([], {month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit"});
+    else msg.textContent = "";
+  } catch (error) {
+    msg.textContent = error instanceof TypeError ? "Historian not responding" : error.message;
+  }
+  draw();
+  // There is nothing new to see until the graph would move by a pixel.
+  const perPixel = options.hours * 3600000 / width;
+  timer = setTimeout(load, Math.min(Math.max(perPixel, 2000), 60000));
+}
+
+// A spacing of 1, 2 or 5 times a power of ten that divides range into about n parts.
+function niceStep(range, n){
+  const raw = range / n;
+  const power = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 5]) if (m * power >= raw) return m * power;
+  return 10 * power;
+}
+
+const TIME_STEPS = [1/60, 1/30, 1/12, 1/6, 1/4, 1/2, 1, 2, 3, 6, 12, 24, 48, 168].map(h => h * 3600000);
+
+function limits(){
+  let lo = Infinity, hi = -Infinity;
+  for (const s of data.series) for (const [, v] of s.points) if (v !== null){
+    lo = Math.min(lo, v);
+    hi = Math.max(hi, v);
+  }
+  if (lo > hi){ lo = 0; hi = 1; }
+  const pad = (hi - lo) * 0.05 || Math.max(Math.abs(hi) * 0.01, 0.5);
+  lo = options.min === null ? lo - pad : options.min;
+  hi = options.max === null ? hi + pad : options.max;
+  if (hi <= lo) hi = lo + 1;
+  return [lo, hi];
+}
+
+function draw(){
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!data || w < 20 || h < 20) return;
+
+  const [lo, hi] = limits();
+  const bottom = h > 60 ? 14 : 0;           // room for the time labels
+  const plot = h - bottom;
+  const x = t => (t - data.start) / (data.now - data.start) * w;
+  const y = v => plot - (v - lo) / (hi - lo) * plot;
+  ctx.font = "10px sans-serif";
+  ctx.lineWidth = 1;
+
+  // value grid
+  const step = niceStep(hi - lo, Math.max(2, plot / 40));
+  const digits = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+  const labels = [];
+  ctx.strokeStyle = "rgba(0,0,0,.12)";
+  ctx.beginPath();
+  for (let k = Math.ceil(lo / step); k * step <= hi; k++){
+    const py = Math.round(y(k * step)) + 0.5;
+    ctx.moveTo(0, py); ctx.lineTo(w, py);
+    labels.push([digits > 6 ? (k * step).toExponential(1) : (k * step).toFixed(digits), py]);
+  }
+  // time grid, lined up with local midnight
+  const range = data.now - data.start;
+  const tstep = TIME_STEPS.find(s => range / s <= Math.max(2, w / 60)) || TIME_STEPS[TIME_STEPS.length - 1];
+  const midnight = new Date(data.start).setHours(0, 0, 0, 0);
+  const times = [];
+  for (let t = midnight + Math.ceil((data.start - midnight) / tstep) * tstep; t <= data.now; t += tstep){
+    const px = Math.round(x(t)) + 0.5;
+    ctx.moveTo(px, 0); ctx.lineTo(px, plot);
+    times.push([t, px]);
+  }
+  ctx.stroke();
+
+  // lines
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, w, plot); ctx.clip();
+  data.series.forEach((s, i) => {
+    const stepped = s.type === "bool" || s.type.endsWith("int");
+    ctx.strokeStyle = color(i);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let last = null;
+    for (const [t, v] of s.points){
+      if (v === null){ last = null; continue; }
+      if (last === null) ctx.moveTo(x(t), y(v));
+      else {
+        if (stepped) ctx.lineTo(x(t), y(last));
+        ctx.lineTo(x(t), y(v));
+      }
+      last = v;
+    }
+    ctx.stroke();
+  });
+  ctx.restore();
+
+  // labels go on top of the lines so they stay readable
+  function text(str, px, py){
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(255,255,255,.8)";
+    ctx.strokeText(str, px, py);
+    ctx.fillText(str, px, py);
+  }
+  ctx.fillStyle = "#333";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  for (const [str, py] of labels) if (py > 6 && py < plot - 5) text(str, 2, py);
+  if (bottom){
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    for (const [t, px] of times) if (px > 15 && px < w - 15){
+      const d = new Date(t);
+      text(tstep >= 24 * 3600000 ? d.toLocaleDateString([], {month: "numeric", day: "numeric"})
+                                 : d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}), px, h);
+    }
+  }
+
+  if (mouse !== null) drawCursor(w, plot, x, y, text);
+}
+
+function drawCursor(w, plot, x, y, text){
+  ctx.strokeStyle = "rgba(0,0,0,.4)";
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(mouse, 0); ctx.lineTo(mouse, plot); ctx.stroke();
+  const t = data.start + mouse / w * (data.now - data.start);
+  const right = mouse < w / 2;
+  ctx.textAlign = right ? "left" : "right";
+  ctx.textBaseline = "top";
+  const px = mouse + (right ? 5 : -5);
+  ctx.fillStyle = "#333";
+  text(new Date(t).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}), px, 3);
+  data.series.forEach((s, i) => {
+    let best = null;
+    for (const p of s.points) if (p[1] !== null && (!best || Math.abs(p[0] - t) < Math.abs(best[0] - t))) best = p;
+    if (!best) return;
+    const value = Number.isInteger(best[1]) ? best[1] : Math.abs(best[1]) < 0.01 ? best[1].toPrecision(3) : best[1].toFixed(2);
+    ctx.fillStyle = color(i);
+    ctx.beginPath(); ctx.arc(x(best[0]), y(best[1]), 3, 0, 2 * Math.PI); ctx.fill();
+    text(data.series.length > 1 ? s.name + " " + value : String(value), px, 16 + 13 * i);
+  });
+}
+
+canvas.addEventListener("pointermove", e => { mouse = e.offsetX; draw(); });
+canvas.addEventListener("pointerleave", () => { mouse = null; draw(); });
+new ResizeObserver(draw).observe(canvas);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+load();
+</script>
+</body>
+</html>
