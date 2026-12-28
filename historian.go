@@ -34,18 +34,44 @@ func runHistorian(ch <-chan [496]byte) {
 // limit, a config-change signal arrives, or ch is closed.
 // Returns true only when ch is closed (program shutting down).
 func writeFile(ch <-chan [496]byte, cfg Config) (done bool) {
-	schema, colMap, err := buildSchema(cfg)
+	fields := make([]TagField, len(cfg.Fields))
+	for i, f := range cfg.Fields {
+		fields[i] = TagField{f.Name, f.Type}
+	}
+	return recording[[496]byte]{
+		dir:      cfg.OutputDir,
+		fields:   fields,
+		ch:       ch,
+		change:   ChangeCh,
+		rotate:   RotateCh,
+		shutdown: ShutdownCh,
+		row: func(raw [496]byte, colMap map[string]int, numCols int) parquet.Row {
+			return makeRow(raw[:], cfg, colMap, numCols)
+		},
+	}.writeFile(cfg)
+}
+
+// recording is something that gets written to its own series of parquet files.
+type recording[T any] struct {
+	dir                      string
+	fields                   []TagField
+	ch                       <-chan T
+	change, rotate, shutdown <-chan struct{}
+	row                      func(v T, colMap map[string]int, numCols int) parquet.Row
+	first                    []T // written before anything from ch
+}
+
+func (rec recording[T]) writeFile(cfg Config) (done bool) {
+	schema, colMap, err := buildSchema(rec.fields)
 	if err != nil {
 		log.Printf("historian: build schema: %v - sleeping 5s", err)
 		time.Sleep(5 * time.Second)
 		return false
 	}
 
-	fname := filepath.Join(cfg.OutputDir,
-		fmt.Sprintf("data_%s.parquet", time.Now().Format("20060102_150405")))
-	f, err := os.Create(fname)
+	f, err := createDataFile(rec.dir)
 	if err != nil {
-		log.Printf("historian: create %q: %v - sleeping 1s", fname, err)
+		log.Printf("historian: %v - sleeping 1s", err)
 		time.Sleep(time.Second)
 		return false
 	}
@@ -58,7 +84,7 @@ func writeFile(ch <-chan [496]byte, cfg Config) (done bool) {
 		}
 	}()
 
-	log.Printf("historian: writing to %s", fname)
+	log.Printf("historian: writing to %s", f.Name())
 	numCols := len(schema.Columns())
 
 	// Set up optional time-based rotation timer, aligned to the configured base time.
@@ -83,17 +109,31 @@ func writeFile(ch <-chan [496]byte, cfg Config) (done bool) {
 		flushCh = ft.C
 	}
 
+	write := func(v T) (full bool) {
+		if _, err := w.WriteRows([]parquet.Row{rec.row(v, colMap, numCols)}); err != nil {
+			log.Printf("historian: write row: %v", err)
+		}
+		if info, err := f.Stat(); err == nil && info.Size() >= cfg.MaxFileSizeBytes {
+			log.Printf("historian: rotating file at %d bytes", info.Size())
+			return true
+		}
+		return false
+	}
+	for _, v := range rec.first {
+		write(v)
+	}
+
 	for {
 		select {
-		case <-ChangeCh:
+		case <-rec.change:
 			log.Printf("historian: config changed - rotating file")
 			return false
 
-		case <-RotateCh:
+		case <-rec.rotate:
 			log.Printf("historian: manual rotation requested")
 			return false
 
-		case <-ShutdownCh:
+		case <-rec.shutdown:
 			log.Printf("historian: shutdown signal - closing file")
 			return true
 
@@ -107,19 +147,27 @@ func writeFile(ch <-chan [496]byte, cfg Config) (done bool) {
 				log.Printf("historian: flush: %v", err)
 			}
 
-		case raw, ok := <-ch:
+		case v, ok := <-rec.ch:
 			if !ok {
 				return true
 			}
-			row := makeRow(raw[:], cfg, colMap, numCols)
-			if _, err := w.WriteRows([]parquet.Row{row}); err != nil {
-				log.Printf("historian: write row: %v", err)
-			}
-			if info, err := f.Stat(); err == nil && info.Size() >= cfg.MaxFileSizeBytes {
-				log.Printf("historian: rotating file at %d bytes", info.Size())
+			if write(v) {
 				return false
 			}
 		}
+	}
+}
+
+// createDataFile makes a new file named after the current time.
+func createDataFile(dir string) (*os.File, error) {
+	base := filepath.Join(dir, "data_"+time.Now().Format("20060102_150405"))
+	name := base + ".parquet"
+	for i := 2; ; i++ {
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
+		if !os.IsExist(err) {
+			return f, err
+		}
+		name = fmt.Sprintf("%s_%d.parquet", base, i) // the last one was made this same second
 	}
 }
 
@@ -140,11 +188,11 @@ func nextRotationTime(now time.Time, interval time.Duration, baseHour, baseMinut
 	return base.Add(time.Duration(n+1) * interval)
 }
 
-func buildSchema(cfg Config) (*parquet.Schema, map[string]int, error) {
+func buildSchema(fields []TagField) (*parquet.Schema, map[string]int, error) {
 	group := parquet.Group{
 		"prevTimestamp": parquet.Timestamp(parquet.Nanosecond),
 	}
-	for _, f := range cfg.Fields {
+	for _, f := range fields {
 		node, err := nodeForType(f.Type)
 		if err != nil {
 			return nil, nil, fmt.Errorf("field %q: %w", f.Name, err)
@@ -175,6 +223,19 @@ func nodeForType(t string) (parquet.Node, error) {
 		return parquet.Leaf(parquet.FloatType), nil
 	case "bool":
 		return parquet.Leaf(parquet.BooleanType), nil
+	// The rest are only for tags.  Unsigned types use the next bigger signed one.
+	case "usint":
+		return parquet.Int(16), nil
+	case "uint":
+		return parquet.Int(32), nil
+	case "udint", "lint":
+		return parquet.Int(64), nil
+	case "ulint":
+		return parquet.Uint(64), nil
+	case "lreal":
+		return parquet.Leaf(parquet.DoubleType), nil
+	case "string":
+		return parquet.String(), nil
 	default:
 		return nil, fmt.Errorf("unknown type %q", t)
 	}

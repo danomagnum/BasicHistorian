@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>PLC Tags - BasicHistorian</title>
+  <style>
+    body { font-family: sans-serif; max-width: 960px; margin: 40px auto; padding: 0 20px; }
+    h1 { border-bottom: 2px solid #333; padding-bottom: 8px; }
+    h2 { border-bottom: 1px solid #ccc; padding-bottom: 4px; margin-top: 28px; }
+    p { margin: 8px 0; }
+    label.wide { display: inline-block; min-width: 120px; }
+    input[type=text], input[type=search], input[type=number] { padding: 4px 6px; box-sizing: border-box; }
+    input[type=number] { width: 100px; }
+    table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+    th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: break-word; }
+    th { background: #f0f0f0; }
+    button { cursor: pointer; padding: 4px 10px; }
+    #add { padding: 8px 28px; font-size: 1.05em; }
+    .hint { color: #666; font-size: .9em; }
+    .ok { color: #2a7a2a; }
+    .error { color: #a00; }
+    .values { max-height: 260px; overflow: auto; font-size: .9em; }
+    .values td { padding: 2px 8px; }
+    #recorded > tbody > tr > td:first-child { max-width: 240px; }
+    .values td:first-child { max-width: 300px; }
+    #taglist { max-height: 380px; overflow: auto; border: 1px solid #ccc; margin: 8px 0; }
+    #taglist label { display: flex; gap: 10px; padding: 3px 10px; cursor: pointer; }
+    #taglist label:nth-child(even) { background: #f7f7f7; }
+    #taglist label:hover { background: #e4eefa; }
+    #taglist .type { margin-left: auto; color: #666; font-size: .9em; text-align: right; }
+    #results div { margin: 4px 0; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<h1>PLC Tags</h1>
+<p><a href="/">&larr; Historian settings</a></p>
+
+<h2>Recorded Tags</h2>
+<p id="none" hidden>No tags are being recorded yet.</p>
+<table id="recorded" hidden>
+  <thead><tr><th>Name</th><th>PLC</th><th>Rate (ms)</th><th>Status</th><th></th></tr></thead>
+  <tbody></tbody>
+</table>
+<p id="status-error" class="error"></p>
+
+<h2>Add Tags</h2>
+<form id="find">
+  <p><label class="wide" for="plc">PLC address:</label>
+    <input type="text" id="plc" value="{{.PLC}}" placeholder="192.168.1.10" required></p>
+  <p><label class="wide" for="path">Path:</label>
+    <input type="text" id="path" value="{{.Path}}">
+    <span class="hint">1,0 is the backplane, slot 0. Leave it empty if the controller has no backplane.</span></p>
+  <p><button type="submit" id="get">Get Tags</button> <span id="find-status" role="status"></span></p>
+</form>
+
+<form id="choose" hidden>
+  <p><input type="search" id="filter" placeholder="Search by name or type" aria-label="Search tags" style="width:100%"></p>
+  <div id="taglist"></div>
+  <p class="hint" id="shown"></p>
+  <p>
+    <label><input type="radio" name="mode" value="poll" checked> Poll</label> &nbsp;
+    <label><input type="radio" name="mode" value="consume"> Consume</label>
+    <span class="hint" id="mode-hint"></span>
+  </p>
+  <p><label class="wide" for="rate">Rate (ms):</label> <input type="number" id="rate" value="1000" min="100" step="1" required></p>
+  <p><label class="wide" for="name">Name:</label> <input type="text" id="name" style="width:320px" disabled>
+    <span class="hint">What it is called in files and graphs.</span></p>
+  <p><button type="submit" id="add" disabled>Record</button></p>
+  <div id="results" role="status"></div>
+</form>
+
+<script>
+"use strict";
+const HOURS = {{.HistoryHours}};
+const $ = id => document.getElementById(id);
+
+function element(tag, props, ...children){
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+
+async function request(url, body){
+  const options = body && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  let response;
+  try { response = await fetch(url, options); }
+  catch (e) { throw new Error("The historian is not responding"); }
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+
+// ---- recorded tags ----
+
+const rows = new Map(); // by name
+
+function makeRow(tag){
+  const row = {};
+  row.rate = element("input", {type: "number", step: 1, min: tag.mode === "poll" ? 100 : 2, ariaLabel: "Rate of " + tag.name});
+  row.save = element("button", {textContent: "Set", hidden: true});
+  row.rate.oninput = () => { row.save.hidden = false; };
+  row.save.onclick = () => change(row, "api/tags/rate", {name: tag.name, rate_ms: Math.round(Number(row.rate.value))});
+  row.status = element("div");
+  row.message = element("div", {className: "error"});
+  row.summary = element("summary");
+  row.values = element("tbody");
+  row.details = element("details", {}, row.summary, element("div", {className: "values"}, element("table", {}, row.values)));
+  row.details.ontoggle = refresh;
+  const remove = element("button", {textContent: "Remove"});
+  remove.onclick = () => {
+    if (confirm("Stop recording " + tag.name + "? What was recorded so far is kept.")) change(row, "api/tags/remove", {name: tag.name});
+  };
+  const what = tag.mode === "poll" ? "polled" : "consumed";
+  row.tr = element("tr", {},
+    element("td", {}, tag.name, element("div", {className: "hint", textContent: (tag.name === tag.tag ? "" : tag.tag + ", ") + what})),
+    element("td", {}, tag.plc, element("div", {className: "hint", textContent: tag.path})),
+    element("td", {}, row.rate, " ", row.save),
+    element("td", {}, row.status, row.message, row.details),
+    element("td", {}, remove));
+  return row;
+}
+
+async function change(row, url, body){
+  row.message.textContent = "";
+  try {
+    await request(url, body);
+    row.save.hidden = true;
+  } catch (e) {
+    row.message.textContent = e.message;
+  }
+  refresh();
+}
+
+function showValue(v){
+  if (v === null) return "";
+  if (typeof v === "number" && !Number.isInteger(v)) return String(Number(v.toPrecision(7)));
+  return String(v);
+}
+
+function updateRow(row, tag){
+  if (row.save.hidden) row.rate.value = tag.rate_ms;
+  const when = tag.last ? new Date(tag.last).toLocaleString() : "";
+  row.status.className = {recording: "ok", error: "error"}[tag.state] || "hint";
+  row.status.textContent = {
+    recording: "Recording, last value " + when,
+    error: tag.error + (when ? " (last value " + when + ")" : ""),
+  }[tag.state] || "Connecting";
+  const values = tag.values || [];
+  row.summary.textContent = values.length === 1 ? "1 value" : values.length + " values";
+  if (!row.details.open) return;
+  if (row.values.rows.length !== values.length || values.some((v, i) => row.values.rows[i].cells[0].textContent !== v.name)){
+    row.values.replaceChildren(...values.map(v => {
+      const graph = element("td");
+      if (v.type !== "string"){
+        graph.append(element("a", {textContent: "Graph", target: "_blank",
+          href: "graph?" + new URLSearchParams({field: v.name, hours: HOURS || 1})}));
+      }
+      return element("tr", {}, element("td", {textContent: v.name}), element("td", {textContent: v.type}), element("td"), graph);
+    }));
+  }
+  values.forEach((v, i) => { row.values.rows[i].cells[2].textContent = showValue(v.value); });
+}
+
+let timer = null, latest = 0;
+async function refresh(){
+  clearTimeout(timer);
+  const id = ++latest;
+  try {
+    const list = await request("api/tags");
+    if (id !== latest) return;
+    $("status-error").textContent = "";
+    $("none").hidden = list.length > 0;
+    $("recorded").hidden = list.length === 0;
+    const body = $("recorded").tBodies[0];
+    for (const [name, row] of rows){
+      if (!list.some(t => t.name === name)){ row.tr.remove(); rows.delete(name); }
+    }
+    for (const tag of list){
+      let row = rows.get(tag.name);
+      if (!row){
+        row = makeRow(tag);
+        rows.set(tag.name, row);
+        body.append(row.tr);
+      }
+      updateRow(row, tag);
+    }
+  } catch (e) {
+    if (id !== latest) return;
+    $("status-error").textContent = e.message;
+  }
+  clearTimeout(timer);
+  timer = setTimeout(refresh, 2000);
+}
+refresh();
+
+// ---- adding tags ----
+
+let found = [];            // tags in the PLC, with their checkbox
+let source = null;         // where they are from
+const LIMIT = 500;         // how many to put on the page at once
+const chosen = () => found.filter(t => t.box.checked);
+
+$("find").onsubmit = async event => {
+  event.preventDefault();
+  const from = {plc: $("plc").value.trim(), path: $("path").value.trim()};
+  $("get").disabled = true;
+  $("find-status").className = "";
+  $("find-status").textContent = "Reading the tag list...";
+  $("results").replaceChildren();
+  try {
+    const list = await request("api/plctags?" + new URLSearchParams(from));
+    source = from;
+    found = list.map(tag => {
+      tag.box = element("input", {type: "checkbox"});
+      tag.box.onchange = selectionChanged;
+      tag.label = element("label", {}, tag.box, element("span", {textContent: tag.name}), element("span", {className: "type", textContent: tag.type}));
+      tag.text = (tag.name + " " + tag.type).toLowerCase();
+      return tag;
+    });
+    $("find-status").textContent = "";
+    $("choose").hidden = false;
+    showTags();
+    selectionChanged();
+    $("filter").focus();
+  } catch (e) {
+    found = [];
+    $("choose").hidden = true;
+    $("find-status").className = "error";
+    $("find-status").textContent = e.message;
+  }
+  $("get").disabled = false;
+};
+
+function showTags(){
+  const words = $("filter").value.toLowerCase().split(/\s+/);
+  const matches = found.filter(t => words.every(w => t.text.includes(w)));
+  $("taglist").replaceChildren(...matches.slice(0, LIMIT).map(t => t.label));
+  countTags(matches.length);
+}
+function countTags(matches){
+  if (matches !== undefined) countTags.matches = matches;
+  const n = chosen().length;
+  $("shown").textContent = countTags.matches + " of " + found.length + " tags from " + source.plc +
+    (countTags.matches > LIMIT ? ", showing the first " + LIMIT : "") + (n ? ". Selected: " + chosen().map(t => t.name).join(", ") : "");
+}
+$("filter").oninput = showTags;
+
+function selectionChanged(){
+  const tags = chosen();
+  countTags();
+  $("add").disabled = tags.length === 0;
+  // Only a single tag can be given another name.
+  $("name").disabled = tags.length !== 1;
+  $("name").value = tags.length === 1 ? tags[0].name : "";
+}
+
+const HINTS = {
+  poll: "The historian reads the tag. At least 100 ms.",
+  consume: "The PLC sends the tag. Only works for tags set up as Produced in the controller, which the tag list doesn't show.",
+};
+function modeChanged(){
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  $("mode-hint").textContent = HINTS[mode];
+  $("rate").min = mode === "poll" ? 100 : 2;
+}
+document.querySelectorAll("input[name=mode]").forEach(r => r.onchange = modeChanged);
+modeChanged();
+
+$("choose").onsubmit = async event => {
+  event.preventDefault();
+  const tags = chosen();
+  const mode = document.querySelector("input[name=mode]:checked").value;
+  const rate = Math.round(Number($("rate").value));
+  const name = tags.length === 1 ? $("name").value.trim() : "";
+  $("add").disabled = true;
+  $("results").replaceChildren();
+  for (const tag of tags){
+    const line = element("div", {textContent: tag.name + ": trying..."});
+    $("results").append(line);
+    try {
+      const added = await request("api/tags/add", {...source, tag: tag.name, name: name || tag.name, mode, rate_ms: rate});
+      tag.box.checked = false;
+      line.className = "ok";
+      line.textContent = added.name + " is being recorded";
+    } catch (e) {
+      line.className = "error";
+      line.textContent = e.message.includes(tag.name) ? e.message : tag.name + ": " + e.message;
+    }
+    refresh();
+  }
+  selectionChanged();
+};
+</script>
+</body>
+</html>

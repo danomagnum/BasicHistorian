@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
+	"time"
 )
 
 const filePath = "config.json"
@@ -19,9 +21,30 @@ type FieldDef struct {
 	BitPos int    `json:"bit_pos"` // bit position within the byte (0-7), only used for bool
 }
 
+// TagDef is a tag that is recorded from a PLC directly, instead of being part of the IO data.
+type TagDef struct {
+	Name   string `json:"name"` // what its values are called in the files and graphs
+	PLC    string `json:"plc"`  // address
+	Path   string `json:"path"` // route from there to the controller, like "1,0"
+	Tag    string `json:"tag"`
+	Mode   string `json:"mode"` // modeConsume or modePoll
+	RateMs int    `json:"rate_ms"`
+	// The values the tag is made of, as of the last time the PLC was asked.
+	Fields []TagField `json:"fields"`
+}
+
+// TagField is one value of a tag.
+type TagField struct {
+	Name string `json:"name"`
+	Type string `json:"type"` // see tagValueType
+}
+
+func (d TagDef) Rate() time.Duration { return time.Duration(d.RateMs) * time.Millisecond }
+
 // Config is the full application configuration.
 type Config struct {
 	Fields               []FieldDef `json:"fields"`
+	Tags                 []TagDef   `json:"tags,omitempty"`
 	MaxFileSizeBytes     int64      `json:"max_file_size_bytes"`
 	OutputDir            string     `json:"output_dir"`
 	RotateIntervalHours  float64    `json:"rotate_interval_hours"`  // 0 = disabled
@@ -60,9 +83,35 @@ func LoadConfig() error {
 	return json.Unmarshal(data, &current)
 }
 
+// SaveConfig saves everything except the tags, which have their own page.  See UpdateTags.
 func SaveConfig(c Config) error {
 	mu.Lock()
 	defer mu.Unlock()
+	c.Tags = current.Tags
+	if err := writeConfig(c); err != nil {
+		return err
+	}
+	select {
+	case ChangeCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// UpdateTags saves a changed list of tags.  change gets a copy it can modify.
+func UpdateTags(change func([]TagDef) ([]TagDef, error)) error {
+	mu.Lock()
+	defer mu.Unlock()
+	c := current
+	var err error
+	c.Tags, err = change(slices.Clone(current.Tags))
+	if err != nil {
+		return err
+	}
+	return writeConfig(c)
+}
+
+func writeConfig(c Config) error {
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
@@ -71,10 +120,6 @@ func SaveConfig(c Config) error {
 		return err
 	}
 	current = c
-	select {
-	case ChangeCh <- struct{}{}:
-	default:
-	}
 	return nil
 }
 

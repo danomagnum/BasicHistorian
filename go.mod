@@ -4,7 +4,7 @@ go 1.24.9
 
 require (
 	github.com/andybalholm/brotli v1.1.1 // indirect
-	github.com/danomagnum/gologix v0.38.0-beta // indirect
+	github.com/danomagnum/gologix v0.47.0-beta // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.17.9 // indirect
 	github.com/npat-efault/crc16 v0.0.0-20161013170008-4128ccbe47c3 // indirect

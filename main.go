@@ -69,6 +69,7 @@ func main() {
 		case ShutdownCh <- struct{}{}:
 		default:
 		}
+		tags.Stop()
 		wg.Wait()
 		log.Printf("main: historian stopped - exiting")
 		os.Exit(0)
@@ -77,17 +78,19 @@ func main() {
 	// Start the gologix EIP server.
 	// Configure a Generic Ethernet Module in the PLC IO tree pointing at this
 	// machine's IP: 496 bytes output (from PLC), 4 bytes input (to PLC).
+	r := gologix.NewRouter()
+	r.Handle([]byte{52, 4}, provider)
+	eipServer := gologix.NewServer(r)
 	go func() {
-		r := gologix.PathRouter{}
-		path := []byte{52, 4}
-		r.Handle(path, provider)
-		s := gologix.NewServer(&r)
 		log.Printf("io: starting gologix server (TCP 44818 / UDP 2222)")
-		if err := s.Serve(); err != nil {
+		if err := eipServer.ListenAndServe(); err != nil {
 			log.Printf("io: server exited: %v", err)
 			os.Exit(1)
 		}
 	}()
+
+	// Consumed tags arrive through the same server.
+	tags.Start(eipServer)
 
 	if err := serveWeb(*addr); err != nil {
 		log.Fatalf("web: %v", err)

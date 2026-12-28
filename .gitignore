@@ -1,3 +1,5 @@
 *.parquet
 basicHistorian
 config.json
+go.work
+go.work.sum

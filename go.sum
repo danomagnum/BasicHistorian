@@ -2,6 +2,8 @@ github.com/andybalholm/brotli v1.1.1 h1:PR2pgnyFznKEugtsUo0xLdDop5SKXd5Qf5ysW+7X
 github.com/andybalholm/brotli v1.1.1/go.mod h1:05ib4cKhjx3OQYUY22hTVd34Bc8upXjOLL2rKwwZBoA=
 github.com/danomagnum/gologix v0.38.0-beta h1:iF+Jiru3XaHbslUgdemmrtI8E1R5BvIHQ12iHoANDIo=
 github.com/danomagnum/gologix v0.38.0-beta/go.mod h1:a0mVZ0+1vBg6R56BLSk68iO9XQGHyqEkyh33OCCIr9k=
+github.com/danomagnum/gologix v0.47.0-beta h1:B+5csMI2WO5KXZ7z4ya0ig0z+gskCk72RizEU6J2ORI=
+github.com/danomagnum/gologix v0.47.0-beta/go.mod h1:D6BE5oj4jvc7t/A3/gwQpCNEIZQgamXe4Ab2+WtIqsU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/klauspost/compress v1.17.9 h1:6KIumPrER1LHsvBVuDa0r5xaG0Es51mhhB9BQB2qeMA=

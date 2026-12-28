@@ -26,6 +26,7 @@ const historyGap = 10 * time.Second
 // drawn without touching the parquet files.  A missing value is NaN.
 type history struct {
 	mu     sync.RWMutex
+	gap    time.Duration // 0 = historyGap
 	fields []FieldDef
 	times  []int64 // unix milliseconds, always increasing
 	vals   [][]float32
@@ -51,11 +52,18 @@ func (h *history) Add(now time.Time, raw []byte, cfg Config) {
 	if cfg.HistoryHours <= 0 {
 		return
 	}
+	h.addRow(now, cfg, cfg.Fields, func(i int) float32 { return toFloat(encodeValue(raw, cfg.Fields[i])) })
+}
+
+func (h *history) addRow(now time.Time, cfg Config, fields []FieldDef, value func(i int) float32) {
+	if cfg.HistoryHours <= 0 {
+		return
+	}
 	t := now.UnixMilli()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.setFields(cfg.Fields)
+	h.setFields(fields)
 
 	// If the clock was set back, what was recorded "after" now can't be placed anymore.
 	for n := len(h.times); n > 0 && h.times[n-1] > t; n = len(h.times) {
@@ -67,10 +75,17 @@ func (h *history) Add(now time.Time, raw []byte, cfg Config) {
 	}
 
 	h.times = append(h.times, t)
-	for i, f := range h.fields {
-		h.vals[i] = append(h.vals[i], toFloat(encodeValue(raw, f)))
+	for i := range h.fields {
+		h.vals[i] = append(h.vals[i], value(i))
 	}
 	h.trim(t - historyWindow(cfg).Milliseconds())
+}
+
+func (h *history) gapMillis() int64 {
+	if h.gap > 0 {
+		return h.gap.Milliseconds()
+	}
+	return historyGap.Milliseconds()
 }
 
 func historyWindow(cfg Config) time.Duration {
@@ -158,7 +173,7 @@ func (h *history) Query(name string, since, until time.Time, points int, average
 	// Start early enough that the first average is a full one.
 	window := average.Milliseconds()
 	first := sort.Search(len(h.times), func(i int) bool { return h.times[i] >= start-window })
-	mean := runningMean{times: h.times, vals: vals, window: window}
+	mean := runningMean{times: h.times, vals: vals, window: window, gap: h.gapMillis()}
 	bucket, last := int64(-1), int64(0)
 	for i := first; i < len(h.times) && h.times[i] <= end; i++ {
 		if !usable(vals[i]) {
@@ -171,7 +186,7 @@ func (h *history) Query(name string, since, until time.Time, points int, average
 		if s.t < start {
 			continue
 		}
-		if last != 0 && s.t-last > historyGap.Milliseconds() {
+		if last != 0 && s.t-last > h.gapMillis() {
 			flush()
 			out = append(out, point{T: last + 1})
 		}
@@ -201,6 +216,7 @@ type runningMean struct {
 	times  []int64
 	vals   []float32
 	window int64
+	gap    int64
 
 	oldest, newest int // sample numbers
 	count          int
@@ -209,7 +225,7 @@ type runningMean struct {
 
 // add includes sample i, which has to be usable, and returns the new mean.
 func (m *runningMean) add(i int) float64 {
-	if m.count > 0 && m.times[i]-m.times[m.newest] > historyGap.Milliseconds() {
+	if m.count > 0 && m.times[i]-m.times[m.newest] > m.gap {
 		m.count = 0
 	}
 	if m.count == 0 {
@@ -240,13 +256,17 @@ func (h *history) Latest() time.Time {
 // Preload fills in the time before the program started from the recorded files.  Samples can
 // keep being added while it runs.
 func (h *history) Preload(cfg Config) {
+	h.preload(cfg, cfg.Fields, cfg.OutputDir)
+}
+
+func (h *history) preload(cfg Config, fields []FieldDef, dir string) {
 	if cfg.HistoryHours <= 0 {
 		return
 	}
 	begin := time.Now()
 	old := history{}
-	old.setFields(cfg.Fields)
-	for _, path := range recentFiles(cfg.OutputDir, begin.Add(-historyWindow(cfg))) {
+	old.setFields(fields)
+	for _, path := range recentFiles(dir, begin.Add(-historyWindow(cfg))) {
 		if err := old.loadFile(path, begin.Add(-historyWindow(cfg))); err != nil {
 			// Normal for a file that is being written, or wasn't closed properly.
 			log.Printf("history: skipping %s: %v", path, err)
@@ -255,7 +275,7 @@ func (h *history) Preload(cfg Config) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.setFields(cfg.Fields)
+	h.setFields(fields)
 	n := len(old.times)
 	if len(h.times) > 0 {
 		n = sort.Search(n, func(i int) bool { return old.times[i] >= h.times[0] })
@@ -265,19 +285,26 @@ func (h *history) Preload(cfg Config) {
 	for i := range h.vals {
 		h.vals[i] = append(old.vals[i], h.vals[i]...)
 	}
-	log.Printf("history: loaded %d samples from files in %v", n, time.Since(begin).Round(time.Millisecond))
+	log.Printf("history: loaded %d samples from files in %s in %v", n, dir, time.Since(begin).Round(time.Millisecond))
 }
 
-// recentFiles lists parquet files modified after cutoff, oldest first.  Subdirectories are included.
+// recentFiles lists parquet files modified after cutoff, oldest first.  Subdirectories are included,
+// except for the one with the recorded tags.
 func recentFiles(dir string, cutoff time.Time) []string {
 	type file struct {
 		path string
 		mod  time.Time
 	}
 	var files []file
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return nil // nothing recorded yet
+	}
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if d.IsDir() && path == filepath.Join(dir, tagsDir) {
+			return filepath.SkipDir
 		}
 		if d.IsDir() || filepath.Ext(path) != ".parquet" {
 			return nil
@@ -377,8 +404,12 @@ func toFloat(v parquet.Value) float32 {
 		return 0
 	case parquet.Int32:
 		return float32(v.Int32())
+	case parquet.Int64:
+		return float32(v.Int64())
 	case parquet.Float:
 		return v.Float()
+	case parquet.Double:
+		return float32(v.Double())
 	}
 	return float32(math.NaN())
 }

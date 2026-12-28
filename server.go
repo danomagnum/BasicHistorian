@@ -35,6 +35,12 @@ func serveWeb(addr string) error {
 	mux.HandleFunc("GET /", handleIndex)
 	mux.HandleFunc("POST /config", handleSaveConfig)
 	mux.HandleFunc("POST /rotate", handleRotate)
+	mux.HandleFunc("GET /tags", handleTagsPage)
+	mux.HandleFunc("GET /api/tags", handleTagStatus)
+	mux.HandleFunc("GET /api/plctags", handleListPLCTags)
+	mux.HandleFunc("POST /api/tags/add", handleAddTag)
+	mux.HandleFunc("POST /api/tags/rate", handleTagRate)
+	mux.HandleFunc("POST /api/tags/remove", handleRemoveTag)
 	mux.HandleFunc("GET /graph", handleGraph)
 	mux.HandleFunc("GET /api/fields", handleFields)
 	mux.HandleFunc("GET /api/data", handleData)
@@ -55,6 +61,7 @@ func handleRotate(w http.ResponseWriter, r *http.Request) {
 	case RotateCh <- struct{}{}:
 	default:
 	}
+	tags.Rotate()
 	http.Redirect(w, r, "/?saved=rotated", http.StatusSeeOther)
 }
 
@@ -163,6 +170,8 @@ func handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tags.SettingsChanged()
+
 	http.Redirect(w, r, "/?saved=1", http.StatusSeeOther)
 }
 
@@ -174,8 +183,11 @@ func buildPageData(savedMsg string) pageData {
 	} else if savedMsg == "rotated" {
 		pd.Message = "File rotation requested."
 	}
-	entries, err := os.ReadDir(cfg.OutputDir)
-	if err == nil {
+	for _, dir := range dataDirs(cfg) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
 		for _, e := range entries {
 			if e.IsDir() || filepath.Ext(e.Name()) != ".parquet" {
 				continue
@@ -184,8 +196,12 @@ func buildPageData(savedMsg string) pageData {
 			if err != nil {
 				continue
 			}
+			name, err := filepath.Rel(cfg.OutputDir, filepath.Join(dir, e.Name()))
+			if err != nil {
+				name = e.Name()
+			}
 			pd.Files = append(pd.Files, fileEntry{
-				Name:    e.Name(),
+				Name:    name,
 				Size:    fmtSize(info.Size()),
 				ModTime: info.ModTime().Format(time.DateTime),
 			})

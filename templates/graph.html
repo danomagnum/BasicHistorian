@@ -18,7 +18,6 @@
 "use strict";
 const options = {{.Options}};
 const DEFAULT_COLORS = ["#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b"];
-const STALE_MS = 30000;
 
 const canvas = document.getElementById("graph");
 const msg = document.getElementById("msg");
@@ -40,7 +39,7 @@ async function load(){
     if (!response.ok) throw new Error((await response.text()).trim());
     data = await response.json();
     if (!data.latest) msg.textContent = "No data yet";
-    else if (data.now - data.latest > STALE_MS) msg.textContent = "No data since " + new Date(data.latest).toLocaleString([], {month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit"});
+    else if (data.now - data.latest > data.stale) msg.textContent = "No data since " + new Date(data.latest).toLocaleString([], {month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit"});
     else msg.textContent = "";
   } catch (error) {
     msg.textContent = error instanceof TypeError ? "Historian not responding" : error.message;

@@ -25,6 +25,7 @@ type dataResponse struct {
 	Now    int64        `json:"now"`    // server time, unix ms
 	Start  int64        `json:"start"`  // start of the requested range, unix ms
 	Latest int64        `json:"latest"` // newest sample, unix ms, 0 if there are none
+	Stale  int64        `json:"stale"`  // how old the newest sample can be before something is wrong, ms
 	Series []seriesData `json:"series"`
 }
 
@@ -35,6 +36,7 @@ func handleFields(w http.ResponseWriter, r *http.Request) {
 	for _, f := range cfg.Fields {
 		fields = append(fields, fieldInfo{f.Name, f.Type})
 	}
+	fields = append(fields, tags.Fields()...)
 	writeJSON(w, map[string]any{"fields": fields, "history_hours": cfg.HistoryHours})
 }
 
@@ -75,21 +77,22 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now()
 	start := now.Add(-time.Duration(hours * float64(time.Hour)))
-	resp := dataResponse{Now: now.UnixMilli(), Start: start.UnixMilli()}
-	if latest := hist.Latest(); !latest.IsZero() {
-		resp.Latest = latest.UnixMilli()
-	}
+	resp := dataResponse{Now: now.UnixMilli(), Start: start.UnixMilli(), Stale: 3 * historyGap.Milliseconds()}
 	for _, name := range names {
-		info, ok := findField(name)
+		info, source, ok := findField(name)
 		if !ok {
 			http.Error(w, fmt.Sprintf("no field named %q", name), http.StatusNotFound)
 			return
 		}
 		// An error here means the field is new and nothing has been recorded yet.
-		pts, _ := hist.Query(name, start, now, points, average)
+		pts, _ := source.Query(name, start, now, points, average)
 		if pts == nil {
 			pts = []point{}
 		}
+		if latest := source.Latest(); !latest.IsZero() {
+			resp.Latest = max(resp.Latest, latest.UnixMilli())
+		}
+		resp.Stale = max(resp.Stale, 3*source.gapMillis())
 		resp.Series = append(resp.Series, seriesData{info, pts})
 	}
 	writeJSON(w, resp)
@@ -106,13 +109,14 @@ func parseAverage(s string) (time.Duration, error) {
 	return time.Duration(*v * float64(time.Second)), nil
 }
 
-func findField(name string) (fieldInfo, bool) {
+// findField gets a field and where its values are, whether it is from the IO data or a tag.
+func findField(name string) (fieldInfo, *history, bool) {
 	for _, f := range GetConfig().Fields {
 		if f.Name == name {
-			return fieldInfo{f.Name, f.Type}, true
+			return fieldInfo{f.Name, f.Type}, &hist, true
 		}
 	}
-	return fieldInfo{}, false
+	return tags.Find(name)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
