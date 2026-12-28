@@ -63,7 +63,7 @@ func TestQueryKeepsSpikesAndShowsGaps(t *testing.T) {
 		}
 		add(&h, cfg, start.Add(time.Duration(i)*time.Second), v)
 	}
-	pts, err := h.Query("Temp", start, start.Add(1000*time.Second), 20)
+	pts, err := h.Query("Temp", start, start.Add(1000*time.Second), 20, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestQueryKeepsSpikesAndShowsGaps(t *testing.T) {
 	if !spike || gaps != 1 || len(pts) > 50 {
 		t.Errorf("spike=%v gaps=%d points=%d", spike, gaps, len(pts))
 	}
-	if _, err := h.Query("Nope", start, start, 20); err == nil {
+	if _, err := h.Query("Nope", start, start, 20, 0); err == nil {
 		t.Error("expected an error for an unknown field")
 	}
 }
@@ -127,5 +127,42 @@ func TestPreloadFromRecordedFile(t *testing.T) {
 	}
 	if h.vals[0][0] != 12.5 || h.vals[0][1] != 13.5 || h.vals[0][2] != 20 || h.vals[1][0] != 1 || h.vals[1][1] != 0 {
 		t.Errorf("wrong values: %v", h.vals)
+	}
+}
+
+func TestQueryAverage(t *testing.T) {
+	var h history
+	cfg := testConfig("")
+	start := time.Unix(1_800_000_000, 0)
+	for i := range 300 {
+		if i >= 200 && i < 250 {
+			continue
+		}
+		v := float32(i % 2 * 10) // averages to 5
+		if i >= 250 {
+			v = 100
+		}
+		add(&h, cfg, start.Add(time.Duration(i)*time.Second), v)
+	}
+	// Starting after the first minute, the very first average should already be a full one.
+	pts, err := h.Query("Temp", start.Add(100*time.Second), start.Add(300*time.Second), 1000, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pts) != 151 { // one for each second plus the gap
+		t.Errorf("got %d points", len(pts))
+	}
+	for i, p := range pts {
+		want := 5.0
+		if i > 100 {
+			want = 100 // nothing from before the gap
+		}
+		if i == 100 {
+			if p.V != nil {
+				t.Errorf("no gap")
+			}
+		} else if p.V == nil || math.Abs(*p.V-want) > 1e-9 {
+			t.Errorf("point %d is wrong, expected %g", i, want)
+		}
 	}
 }

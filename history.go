@@ -120,7 +120,8 @@ func (h *history) setFields(fields []FieldDef) {
 
 // Query returns one field between two times.  When there is more data than points to show,
 // the lowest and highest value of each interval are kept so short spikes stay visible.
-func (h *history) Query(name string, since, until time.Time, points int) ([]point, error) {
+// With average set, each value is the mean of that much time leading up to it.
+func (h *history) Query(name string, since, until time.Time, points int, average time.Duration) ([]point, error) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -132,48 +133,98 @@ func (h *history) Query(name string, since, until time.Time, points int) ([]poin
 	start, end := since.UnixMilli(), until.UnixMilli()
 	width := max((end-start)/int64(points), 1)
 
-	out := make([]point, 0, 2*points)
-	add := func(i int) {
-		v := float64(vals[i])
-		out = append(out, point{h.times[i], &v})
+	type sample struct {
+		t int64
+		v float64
 	}
-	lo, hi := -1, -1 // sample numbers of the lowest and highest value in this interval
+	out := make([]point, 0, 2*points)
+	add := func(s sample) { out = append(out, point{s.t, &s.v}) }
+	var lo, hi sample // lowest and highest value in this interval
+	have := false
 	flush := func() {
-		if lo < 0 {
+		if !have {
 			return
 		}
-		add(min(lo, hi))
-		if lo != hi {
-			add(max(lo, hi))
+		have = false
+		if lo.t > hi.t {
+			lo, hi = hi, lo
 		}
-		lo, hi = -1, -1
+		add(lo)
+		if lo.t != hi.t {
+			add(hi)
+		}
 	}
 
+	// Start early enough that the first average is a full one.
+	window := average.Milliseconds()
+	first := sort.Search(len(h.times), func(i int) bool { return h.times[i] >= start-window })
+	mean := runningMean{times: h.times, vals: vals, window: window}
 	bucket, last := int64(-1), int64(0)
-	first := sort.Search(len(h.times), func(i int) bool { return h.times[i] >= start })
 	for i := first; i < len(h.times) && h.times[i] <= end; i++ {
-		if v := float64(vals[i]); math.IsNaN(v) || math.IsInf(v, 0) {
+		if !usable(vals[i]) {
 			continue
 		}
-		t := h.times[i]
-		if last != 0 && t-last > historyGap.Milliseconds() {
+		s := sample{h.times[i], float64(vals[i])}
+		if window > 0 {
+			s.v = mean.add(i)
+		}
+		if s.t < start {
+			continue
+		}
+		if last != 0 && s.t-last > historyGap.Milliseconds() {
 			flush()
 			out = append(out, point{T: last + 1})
 		}
-		if b := (t - start) / width; b != bucket {
+		if b := (s.t - start) / width; b != bucket {
 			flush()
 			bucket = b
 		}
-		if lo < 0 || vals[i] < vals[lo] {
-			lo = i
+		if !have || s.v < lo.v {
+			lo = s
 		}
-		if hi < 0 || vals[i] > vals[hi] {
-			hi = i
+		if !have || s.v > hi.v {
+			hi = s
 		}
-		last = t
+		have = true
+		last = s.t
 	}
 	flush()
 	return out, nil
+}
+
+func usable(v float32) bool {
+	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+}
+
+// runningMean averages the samples of the last window milliseconds.  It starts over after a gap.
+type runningMean struct {
+	times  []int64
+	vals   []float32
+	window int64
+
+	oldest, newest int // sample numbers
+	count          int
+	sum            float64
+}
+
+// add includes sample i, which has to be usable, and returns the new mean.
+func (m *runningMean) add(i int) float64 {
+	if m.count > 0 && m.times[i]-m.times[m.newest] > historyGap.Milliseconds() {
+		m.count = 0
+	}
+	if m.count == 0 {
+		m.oldest, m.sum = i, 0
+	}
+	m.newest = i
+	m.sum += float64(m.vals[i])
+	m.count++
+	for ; m.times[m.oldest] <= m.times[i]-m.window && m.oldest < i; m.oldest++ {
+		if usable(m.vals[m.oldest]) {
+			m.sum -= float64(m.vals[m.oldest])
+			m.count--
+		}
+	}
+	return m.sum / float64(m.count)
 }
 
 // Latest returns the time of the newest sample, or the zero time if there aren't any.

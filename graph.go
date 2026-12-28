@@ -39,6 +39,8 @@ func handleFields(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleData returns recent values: GET /api/data?field=A&field=B&hours=12&points=600
+//
+// average=N smooths the values over N seconds.
 func handleData(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	hours := 1.0
@@ -60,6 +62,11 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 		}
 		points = min(points, 5000)
 	}
+	average, err := parseAverage(q.Get("average"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	names := q["field"]
 	if len(names) == 0 {
 		http.Error(w, "no field given", http.StatusBadRequest)
@@ -79,13 +86,24 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// An error here means the field is new and nothing has been recorded yet.
-		pts, _ := hist.Query(name, start, now, points)
+		pts, _ := hist.Query(name, start, now, points, average)
 		if pts == nil {
 			pts = []point{}
 		}
 		resp.Series = append(resp.Series, seriesData{info, pts})
 	}
 	writeJSON(w, resp)
+}
+
+func parseAverage(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, nil
+	}
+	v := parseFinite(s)
+	if v == nil || *v < 0 || *v > 24*3600 {
+		return 0, fmt.Errorf("bad average, it should be a number of seconds")
+	}
+	return time.Duration(*v * float64(time.Second)), nil
 }
 
 func findField(name string) (fieldInfo, bool) {
@@ -113,16 +131,19 @@ type graphOptions struct {
 	Hours  float64  `json:"hours"`
 	Min    *float64 `json:"min"` // nil = fit to the data
 	Max    *float64 `json:"max"`
+	// Seconds to average over, passed on to handleData.  Empty = don't.
+	Average string `json:"average"`
 }
 
 // handleGraph serves a page with nothing but a graph on it, meant for an iframe:
 //
 //	GET /graph?field=Temperature&hours=12&min=0&max=100&color=%23FF0000
 //
-// field and color can be repeated to put several lines on one graph.
+// field and color can be repeated to put several lines on one graph.  average=N smooths them over
+// N seconds.
 func handleGraph(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	opt := graphOptions{Fields: q["field"], Colors: q["color"], Hours: 1}
+	opt := graphOptions{Fields: q["field"], Colors: q["color"], Hours: 1, Average: q.Get("average")}
 	if len(opt.Fields) == 0 {
 		http.Error(w, "no field given", http.StatusBadRequest)
 		return
