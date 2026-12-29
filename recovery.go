@@ -31,6 +31,8 @@ import (
 
 const (
 	recoveryExt = ".recovery"
+	damagedExt  = ".damaged" // a recovery file that can't be read
+	tempExt     = ".tmp"     // a parquet file that is being made from a recovery file
 
 	recoveryBlockSize = 1 << 20 // write a block when it gets this big, even if it isn't time to flush
 	recoveryMaxBlock  = 1 << 28 // anything bigger is garbage
@@ -195,12 +197,12 @@ func recoverFile(path string) error {
 	}
 	defer from.Close()
 
-	temp := path + ".tmp"
+	temp := path + tempExt
 	rows, last, err := convertRecovery(bufio.NewReader(from), temp)
 	defer os.Remove(temp) // does nothing when it was renamed
 	if errors.Is(err, errBadRecovery) {
 		// Trying again won't help, but maybe someone wants to look at it.
-		if rerr := os.Rename(path+recoveryExt, path+".damaged"); rerr != nil {
+		if rerr := os.Rename(path+recoveryExt, path+damagedExt); rerr != nil {
 			return rerr
 		}
 		return err
@@ -266,7 +268,7 @@ func convertRecovery(from io.Reader, to string) (rows int64, last time.Time, err
 		block, err := readRecoveryBlock(from)
 		if err != nil {
 			if err != io.EOF {
-				log.Printf("recovery: ignoring the end of %s: %v", strings.TrimSuffix(filepath.Base(to), ".tmp"), err)
+				log.Printf("recovery: ignoring the end of %s: %v", strings.TrimSuffix(filepath.Base(to), tempExt), err)
 			}
 			break
 		}
