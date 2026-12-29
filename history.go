@@ -255,8 +255,14 @@ func (h *history) Latest() time.Time {
 
 // Preload fills in the time before the program started from the recorded files.  Samples can
 // keep being added while it runs.
-func (h *history) Preload(cfg Config) {
-	h.preload(cfg, cfg.Fields, cfg.OutputDir)
+//
+// Everything goes at the time it was recorded.  The time that the program wasn't running shows up as a
+// break in the line, like any other time without samples.
+func (h *history) Preload() {
+	if waitForDataDir(func() bool { return false }) {
+		cfg := GetConfig()
+		h.preload(cfg, cfg.Fields, cfg.OutputDir)
+	}
 }
 
 func (h *history) preload(cfg Config, fields []FieldDef, dir string) {
@@ -264,18 +270,25 @@ func (h *history) preload(cfg Config, fields []FieldDef, dir string) {
 		return
 	}
 	begin := time.Now()
+	recoverDir(dir)
 	old := history{}
 	old.setFields(fields)
 	for _, path := range recentFiles(dir, begin.Add(-historyWindow(cfg))) {
+		if _, open := openFiles.Load(path); open {
+			continue // can't be read yet, and what is in it is in memory already
+		}
 		if err := old.loadFile(path, begin.Add(-historyWindow(cfg))); err != nil {
-			// Normal for a file that is being written, or wasn't closed properly.
 			log.Printf("history: skipping %s: %v", path, err)
 		}
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.setFields(fields)
+	if len(h.fields) > 0 {
+		old.setFields(h.fields) // they can have changed while the files were loading
+	} else {
+		h.setFields(fields)
+	}
 	n := len(old.times)
 	if len(h.times) > 0 {
 		n = sort.Search(n, func(i int) bool { return old.times[i] >= h.times[0] })

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -134,7 +133,12 @@ func (m *tagManager) apply() {
 			m.streamsMu.Lock()
 			m.streams[def.Name] = s
 			m.streamsMu.Unlock()
-			go s.hist.preload(cfg, historyFields(def.Fields), s.dir(cfg))
+			go func() {
+				if waitForDataDir(func() bool { return m.get(s.name) != s }) {
+					cfg := GetConfig()
+					s.hist.preload(cfg, historyFields(s.currentFields()), s.dir(cfg))
+				}
+			}()
 		}
 		s.setRate(def.Rate())
 	}
@@ -382,6 +386,7 @@ type tagStream struct {
 
 	// Only used by the source, or when there is none.
 	samples    chan tagSample
+	writerStop chan struct{}
 	writerDone chan struct{}
 }
 
@@ -456,8 +461,9 @@ func (s *tagStream) setType(tag gologix.KnownTag) error {
 	}
 	if s.samples == nil {
 		s.samples = make(chan tagSample, 1024)
+		s.writerStop = make(chan struct{})
 		s.writerDone = make(chan struct{})
-		go s.write(s.samples, s.writerDone, fields)
+		go s.write(s.samples, s.writerStop, s.writerDone, fields)
 	}
 	return nil
 }
@@ -504,35 +510,35 @@ func (s *tagStream) stopWriter() {
 	if s.samples == nil {
 		return
 	}
+	close(s.writerStop)
 	close(s.samples)
 	<-s.writerDone
 	s.samples = nil
 }
 
-// write puts samples in files until the channel is closed.
-func (s *tagStream) write(samples <-chan tagSample, done chan<- struct{}, fields []TagField) {
+// write puts samples in files until it is stopped and has written all of them.
+func (s *tagStream) write(samples <-chan tagSample, stop <-chan struct{}, done chan<- struct{}, fields []TagField) {
 	defer close(done)
+	var first []tagSample
 	for {
 		// Don't leave empty files behind while there is nothing to record.
-		first, ok := <-samples
-		if !ok {
-			return
+		if len(first) == 0 {
+			sample, ok := <-samples
+			if !ok {
+				return
+			}
+			first = []tagSample{sample}
 		}
 		cfg := GetConfig()
-		dir := s.dir(cfg)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			log.Printf("tags: %v - retrying in 5s", err)
-			time.Sleep(5 * time.Second)
-			continue
-		}
 		finished := recording[tagSample]{
-			dir:    dir,
+			dir:    s.dir(cfg),
 			fields: fields,
 			ch:     samples,
 			change: s.change,
 			rotate: s.rotate,
+			stop:   stop,
 			row:    tagRow,
-			first:  []tagSample{first},
+			first:  &first,
 		}.writeFile(cfg)
 		cleanupDataDir(cfg)
 		if finished {

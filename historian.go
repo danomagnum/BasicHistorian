@@ -12,16 +12,11 @@ import (
 	parquet "github.com/parquet-go/parquet-go"
 )
 
-// Run reads raw 496-byte IO output frames from ch and writes them to rotating
-// parquet files. It does not return until ch is closed.
+// runHistorian reads raw 496-byte IO output frames from ch and writes them to rotating
+// parquet files. It does not return until ch is closed or the program is stopping.
 func runHistorian(ch <-chan [496]byte) {
 	for {
 		cfg := GetConfig()
-		if err := os.MkdirAll(cfg.OutputDir, 0755); err != nil {
-			log.Printf("historian: mkdir %q: %v - retrying in 5s", cfg.OutputDir, err)
-			time.Sleep(5 * time.Second)
-			continue
-		}
 		done := writeFile(ch, cfg)
 		cleanupDataDir(cfg)
 		if done {
@@ -32,19 +27,19 @@ func runHistorian(ch <-chan [496]byte) {
 
 // writeFile writes rows to one parquet file until the file reaches the size
 // limit, a config-change signal arrives, or ch is closed.
-// Returns true only when ch is closed (program shutting down).
+// Returns true only when the program is shutting down.
 func writeFile(ch <-chan [496]byte, cfg Config) (done bool) {
 	fields := make([]TagField, len(cfg.Fields))
 	for i, f := range cfg.Fields {
 		fields[i] = TagField{f.Name, f.Type}
 	}
 	return recording[[496]byte]{
-		dir:      cfg.OutputDir,
-		fields:   fields,
-		ch:       ch,
-		change:   ChangeCh,
-		rotate:   RotateCh,
-		shutdown: ShutdownCh,
+		dir:    cfg.OutputDir,
+		fields: fields,
+		ch:     ch,
+		change: ChangeCh,
+		rotate: RotateCh,
+		stop:   ShutdownCh,
 		row: func(raw [496]byte, colMap map[string]int, numCols int) parquet.Row {
 			return makeRow(raw[:], cfg, colMap, numCols)
 		},
@@ -53,39 +48,44 @@ func writeFile(ch <-chan [496]byte, cfg Config) (done bool) {
 
 // recording is something that gets written to its own series of parquet files.
 type recording[T any] struct {
-	dir                      string
-	fields                   []TagField
-	ch                       <-chan T
-	change, rotate, shutdown <-chan struct{}
-	row                      func(v T, colMap map[string]int, numCols int) parquet.Row
-	first                    []T // written before anything from ch
+	dir            string
+	fields         []TagField
+	ch             <-chan T
+	change, rotate <-chan struct{}
+	stop           <-chan struct{} // closed to finish the file, after writing what is in ch already
+	row            func(v T, colMap map[string]int, numCols int) parquet.Row
+	first          *[]T // written before anything from ch, and emptied then
+}
+
+// pause waits before trying something again.  It returns true if there is no point in that because
+// recording was stopped.
+func (rec recording[T]) pause(d time.Duration) (stopped bool) {
+	select {
+	case <-rec.stop:
+		log.Printf("historian: stopping without a file in %s", rec.dir)
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 func (rec recording[T]) writeFile(cfg Config) (done bool) {
 	schema, colMap, err := buildSchema(rec.fields)
 	if err != nil {
-		log.Printf("historian: build schema: %v - sleeping 5s", err)
-		time.Sleep(5 * time.Second)
-		return false
+		log.Printf("historian: build schema: %v - retrying in 5s", err)
+		return rec.pause(5 * time.Second)
 	}
-
-	f, err := createDataFile(rec.dir)
+	out, err := openDataFile(rec.dir, schema, rec.fields, cfg.FlushIntervalSeconds > 0)
 	if err != nil {
-		log.Printf("historian: %v - sleeping 1s", err)
-		time.Sleep(time.Second)
-		return false
+		log.Printf("historian: %v - retrying in 5s", err)
+		return rec.pause(5 * time.Second)
 	}
-	defer f.Close()
-
-	w := parquet.NewWriter(f, schema)
-	defer func() {
-		if cerr := w.Close(); cerr != nil {
-			log.Printf("historian: close writer: %v", cerr)
-		}
-	}()
-
-	log.Printf("historian: writing to %s", f.Name())
+	defer out.finish()
+	log.Printf("historian: writing to %s", out.f.Name())
 	numCols := len(schema.Columns())
+
+	// If the disk had a problem before, there can be something to recover now that it works again.
+	go recoverDir(rec.dir)
 
 	// Set up optional time-based rotation timer, aligned to the configured base time.
 	// Rotations fire at base_time + n*interval, so a manual rotation mid-interval
@@ -109,18 +109,23 @@ func (rec recording[T]) writeFile(cfg Config) (done bool) {
 		flushCh = ft.C
 	}
 
+	// write returns true when it's time for a new file.
 	write := func(v T) (full bool) {
-		if _, err := w.WriteRows([]parquet.Row{rec.row(v, colMap, numCols)}); err != nil {
-			log.Printf("historian: write row: %v", err)
+		if err := out.write(rec.row(v, colMap, numCols)); err != nil {
+			log.Printf("historian: write row: %v - starting a new file", err)
+			return true
 		}
-		if info, err := f.Stat(); err == nil && info.Size() >= cfg.MaxFileSizeBytes {
+		if info, err := out.f.Stat(); err == nil && info.Size() >= cfg.MaxFileSizeBytes {
 			log.Printf("historian: rotating file at %d bytes", info.Size())
 			return true
 		}
 		return false
 	}
-	for _, v := range rec.first {
-		write(v)
+	if rec.first != nil {
+		for _, v := range *rec.first {
+			write(v)
+		}
+		*rec.first = nil
 	}
 
 	for {
@@ -133,9 +138,19 @@ func (rec recording[T]) writeFile(cfg Config) (done bool) {
 			log.Printf("historian: manual rotation requested")
 			return false
 
-		case <-rec.shutdown:
-			log.Printf("historian: shutdown signal - closing file")
-			return true
+		case <-rec.stop:
+			log.Printf("historian: stopping - closing %s", out.f.Name())
+			for {
+				select {
+				case v, ok := <-rec.ch:
+					if !ok {
+						return true
+					}
+					write(v)
+				default:
+					return true
+				}
+			}
 
 		case <-rotateCh:
 			log.Printf("historian: scheduled time-based rotation (interval %.4g hours, base %q)",
@@ -143,8 +158,10 @@ func (rec recording[T]) writeFile(cfg Config) (done bool) {
 			return false
 
 		case <-flushCh:
-			if err := w.Flush(); err != nil {
-				log.Printf("historian: flush: %v", err)
+			// Nothing more can be written after an error, even if the disk is fine again.
+			if err := out.flush(); err != nil {
+				log.Printf("historian: flush: %v - starting a new file", err)
+				return rec.pause(time.Second)
 			}
 
 		case v, ok := <-rec.ch:
@@ -154,6 +171,80 @@ func (rec recording[T]) writeFile(cfg Config) (done bool) {
 			if write(v) {
 				return false
 			}
+		}
+	}
+}
+
+// dataFile is a parquet file that is being written, along with its recovery file.
+type dataFile struct {
+	f        *os.File
+	w        *parquet.Writer
+	recovery *recoveryFile // nil if there isn't one
+}
+
+func openDataFile(dir string, schema *parquet.Schema, fields []TagField, recovery bool) (*dataFile, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	f, err := createDataFile(dir)
+	if err != nil {
+		return nil, err
+	}
+	openFiles.Store(f.Name(), true)
+	out := &dataFile{f: f, w: parquet.NewWriter(f, schema)}
+	if recovery {
+		out.recovery, err = createRecoveryFile(f.Name(), fields)
+		if err != nil {
+			log.Printf("historian: a crash will lose %s: %v", f.Name(), err)
+		}
+	}
+	return out, nil
+}
+
+func (d *dataFile) write(row parquet.Row) error {
+	if d.recovery != nil {
+		if err := d.recovery.add(row); err != nil {
+			return err
+		}
+	}
+	_, err := d.w.WriteRows([]parquet.Row{row})
+	return err
+}
+
+func (d *dataFile) flush() error {
+	if d.recovery != nil {
+		if err := d.recovery.flush(); err != nil {
+			return err
+		}
+	}
+	return d.w.Flush()
+}
+
+// finish closes the file.  The recovery file is only deleted if everything really is on the disk.
+func (d *dataFile) finish() {
+	defer openFiles.Delete(d.f.Name())
+	err := d.w.Close()
+	if err == nil {
+		err = d.f.Sync()
+	}
+	if cerr := d.f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		log.Printf("historian: could not finish %s: %v", d.f.Name(), err)
+	}
+	if d.recovery == nil {
+		return
+	}
+	if err != nil {
+		if ferr := d.recovery.flush(); ferr != nil {
+			log.Printf("historian: recovery file: %v", ferr)
+		}
+	}
+	d.recovery.f.Close()
+	if err == nil {
+		if err := os.Remove(d.recovery.f.Name()); err != nil {
+			log.Printf("historian: %v", err)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"os"
@@ -30,8 +31,6 @@ func main() {
 		log.Printf("config: load error: %v (using defaults)", err)
 	}
 
-	go hist.Preload(GetConfig())
-
 	// ioCh bridges the gologix channel provider to the historian.
 	ioCh := make(chan [496]byte, 2048)
 
@@ -52,27 +51,19 @@ func main() {
 		}
 	}()
 
-	var wg sync.WaitGroup
-	wg.Add(1)
+	// Finish the files and exit when asked to stop, or when the terminal this runs in is closed.
+	stopSignals := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // it is with nohup
+		stopSignals = append(stopSignals, syscall.SIGHUP)
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, stopSignals...)
+	// Whatever the log is piped to can be gone before the files are finished.
+	signal.Ignore(syscall.SIGPIPE)
 	go func() {
-		defer wg.Done()
-		runHistorian(ioCh)
-	}()
-
-	// Catch SIGINT / SIGTERM and gracefully close the active parquet file.
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		sig := <-sigCh
 		log.Printf("main: received signal %s - shutting down", sig)
-		select {
-		case ShutdownCh <- struct{}{}:
-		default:
-		}
-		tags.Stop()
-		wg.Wait()
-		log.Printf("main: historian stopped - exiting")
-		os.Exit(0)
+		shutdown(0)
 	}()
 
 	// Start the gologix EIP server.
@@ -85,14 +76,56 @@ func main() {
 		log.Printf("io: starting gologix server (TCP 44818 / UDP 2222)")
 		if err := eipServer.ListenAndServe(); err != nil {
 			log.Printf("io: server exited: %v", err)
-			os.Exit(1)
+			shutdown(1)
 		}
+	}()
+
+	// Another copy of this program can't get past here because the ports are taken.  Otherwise it would
+	// try to recover the files that the first one is still writing.
+	eipServer.WaitReady(context.Background())
+	go recoverAll()
+	go hist.Preload()
+	writers.Add(1)
+	go func() {
+		defer writers.Done()
+		runHistorian(ioCh)
 	}()
 
 	// Consumed tags arrive through the same server.
 	tags.Start(eipServer)
 
 	if err := serveWeb(*addr); err != nil {
-		log.Fatalf("web: %v", err)
+		log.Printf("web: %v", err)
+		shutdown(1)
 	}
+}
+
+var (
+	writers      sync.WaitGroup
+	shutdownOnce sync.Once
+)
+
+// shutdownTimeout is how long the files can take to finish.  With a network disk that is gone it could
+// be forever.  It has to be less than the 90 seconds that systemd waits.
+const shutdownTimeout = 30 * time.Second
+
+// shutdown finishes the files and exits.
+func shutdown(code int) {
+	shutdownOnce.Do(func() {
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			close(ShutdownCh)
+			tags.Stop()
+			writers.Wait()
+		}()
+		select {
+		case <-finished:
+			log.Printf("main: historian stopped - exiting")
+		case <-time.After(shutdownTimeout):
+			log.Printf("main: giving up on finishing the files, they will be recovered at the next start")
+			code = 1
+		}
+		os.Exit(code)
+	})
 }

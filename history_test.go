@@ -121,7 +121,7 @@ func TestPreloadFromRecordedFile(t *testing.T) {
 
 	var h history
 	add(&h, cfg, time.Now().Add(2*time.Second), 20) // arrived while loading
-	h.Preload(cfg)
+	h.preload(cfg, cfg.Fields, cfg.OutputDir)
 	if len(h.times) != 3 {
 		t.Fatalf("expected 3 samples, got %d", len(h.times))
 	}
